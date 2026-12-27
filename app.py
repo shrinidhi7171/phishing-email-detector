@@ -1,11 +1,14 @@
 import streamlit as st
 import joblib
 import re
+import html
 import sqlite3
 import base64
+import difflib
 import requests
 import pandas as pd
 from datetime import datetime
+from urllib.parse import urlparse
 from email import policy
 from email.parser import BytesParser
 
@@ -49,25 +52,73 @@ def save_scan(source, label, risk_score, url_count, indicators):
 
 init_db()
 
-# --- Helper Functions (Static & Safe) ---
+# --- Security & Detection Helpers (100% Static & Safe) ---
+URGENT_WORDS = [
+    "urgent", "verify", "suspended", "immediately", "password",
+    "account", "click here", "login", "bank", "confirm",
+    "unauthorized", "expire", "limited time", "action required", "update your"
+]
+
+POPULAR_BRANDS = [
+    "paypal", "google", "microsoft", "apple", "amazon",
+    "netflix", "facebook", "instagram", "linkedin", "chase",
+    "bankofamerica", "hdfc", "icici", "sbi", "dropbox"
+]
+
 def defang_url(url):
     return url.replace("http://", "hxxp://").replace("https://", "hxxps://").replace(".", "[.]")
 
 def extract_urls(text):
     return list(set(re.findall(r"https?://[^\s<>\"']+", text)))
 
+def normalize_homoglyphs(domain):
+    replacements = {"0": "o", "1": "l", "3": "e", "5": "s", "rn": "m", "vv": "w"}
+    norm = domain.lower()
+    for k, v in replacements.items():
+        norm = norm.replace(k, v)
+    return norm
+
+def check_lookalike_domains(urls):
+    alerts = []
+    for u in urls:
+        parsed = urlparse(u)
+        host = (parsed.hostname or "").lower()
+        if not host:
+            continue
+
+        # 1. Check for Punycode or non-ASCII homoglyph characters
+        if "xn--" in host or any(ord(c) > 127 for c in host):
+            alerts.append(f"Homoglyph/IDN spoofing suspected in domain: {defang_url(host)}")
+            continue
+
+        # 2. Check for typosquatting against major brands
+        norm_host = normalize_homoglyphs(host)
+        parts = [p for p in re.split(r"[.-]", norm_host) if p and p not in ("www", "com", "org", "net", "in", "co")]
+        for brand in POPULAR_BRANDS:
+            # Skip if it's the exact official domain (e.g., paypal.com or mail.google.com)
+            if host == f"{brand}.com" or host.endswith(f".{brand}.com"):
+                continue
+            for part in parts:
+                similarity = difflib.SequenceMatcher(None, part, brand).ratio()
+                if (brand in part and host != f"{brand}.com") or (0.78 <= similarity < 1.0):
+                    alerts.append(f"Possible lookalike domain mimicking '{brand}': {defang_url(host)}")
+                    break
+    return list(set(alerts))
+
 def analyze_indicators(text, urls, headers=None):
     warnings = []
-    urgent_words = ["urgent", "verify", "suspended", "immediately", "password", "account", "click here", "login", "bank", "confirm"]
-    found_words = [w for w in urgent_words if w in text.lower()]
+    found_words = [w for w in URGENT_WORDS if w in text.lower()]
     if found_words:
-        warnings.append(f"Urgent/phishing keywords found: {', '.join(found_words[:5])}")
+        warnings.append(f"Urgent/manipulative keywords found: {', '.join(found_words[:6])}")
 
     if any(re.search(r"https?://\d+\.\d+\.\d+\.\d+", u) for u in urls):
         warnings.append("URL uses a raw IP address instead of a domain name")
 
     if len(urls) >= 3:
         warnings.append(f"High number of links detected ({len(urls)} URLs)")
+
+    lookalike_alerts = check_lookalike_domains(urls)
+    warnings.extend(lookalike_alerts)
 
     if headers:
         from_hdr = headers.get("From", "")
@@ -77,7 +128,17 @@ def analyze_indicators(text, urls, headers=None):
 
     if not warnings:
         warnings.append("No major static rule-based red flags detected")
-    return warnings
+    return warnings, found_words
+
+def highlight_email_text(text, flagged_words):
+    safe_text = html.escape(text)
+    for word in sorted(flagged_words, key=len, reverse=True):
+        pattern = re.compile(re.escape(html.escape(word)), re.IGNORECASE)
+        safe_text = pattern.sub(
+            lambda m: f"<mark style='background-color:#ff4b4b; color:white; padding:1px 5px; border-radius:4px; font-weight:600;'>{m.group(0)}</mark>",
+            safe_text
+        )
+    return safe_text.replace("\n", "<br>")
 
 def check_virustotal(url, api_key):
     try:
@@ -99,7 +160,7 @@ def check_virustotal(url, api_key):
 
 # --- UI Layout ---
 st.title("🛡️ Phishing Email Detection System")
-st.caption("Static ML analysis (Logistic Regression + TF-IDF) with explainable indicators and optional VirusTotal URL reputation lookup.")
+st.caption("Static ML analysis (Logistic Regression + TF-IDF) with lookalike domain detection, highlighted red flags, and optional VirusTotal lookup.")
 
 tab_scan, tab_history = st.tabs(["🔍 Analyze Email", "📜 Scan History"])
 
@@ -110,7 +171,11 @@ with tab_scan:
     source_name = "Pasted Text"
 
     if input_mode == "Paste Email Text":
-        email_text = st.text_area("Paste email subject & body here:", height=180, placeholder="e.g. URGENT: Your account has been suspended...")
+        email_text = st.text_area(
+            "Paste email subject & body here:",
+            height=180,
+            placeholder="e.g. URGENT: Your PayPal account has been suspended! Verify immediately at http://paypa1-secure-login.xyz"
+        )
     else:
         uploaded = st.file_uploader("Upload an .eml file (max 2 MB)", type=["eml"])
         if uploaded is not None:
@@ -124,7 +189,7 @@ with tab_scan:
                 source_name = uploaded.name
                 st.info(f"Loaded **{source_name}** — Subject: *{email_headers['Subject']}*")
 
-    # Optional VirusTotal toggle (OFF by default for safety compliance)
+    # Optional VirusTotal toggle (OFF by default for safety)
     enable_vt = st.checkbox("Optional: Check extracted URLs on VirusTotal (sends URL hash to API)")
 
     if st.button("Analyze Email", type="primary"):
@@ -135,27 +200,54 @@ with tab_scan:
             risk_score = model.predict_proba(vec)[0][1] * 100
             label = "PHISHING" if risk_score >= 50 else "SAFE"
             urls = extract_urls(email_text)
-            indicators = analyze_indicators(email_text, urls, email_headers)
+            indicators, flagged_words = analyze_indicators(email_text, urls, email_headers)
 
             # Save to SQLite history
             save_scan(source_name, label, risk_score, len(urls), indicators)
 
-            # Display results
+            # Risk tier & color
+            if risk_score >= 70:
+                tier, bar_color = "HIGH RISK", "#ff4b4b"
+            elif risk_score >= 40:
+                tier, bar_color = "MEDIUM RISK", "#ffa421"
+            else:
+                tier, bar_color = "LOW RISK", "#21c354"
+
+            # Display verdict & score
             col1, col2 = st.columns(2)
             with col1:
                 if label == "PHISHING":
-                    st.error(f"### Verdict: 🚨 {label}")
+                    st.error(f"### Verdict: 🚨 {label} ({tier})")
                 else:
-                    st.success(f"### Verdict: ✅ {label}")
+                    st.success(f"### Verdict: ✅ {label} ({tier})")
             with col2:
                 st.metric("Phishing Risk Score", f"{risk_score:.1f} / 100")
 
-            st.progress(int(min(max(risk_score, 0), 100)))
+            # Custom color-coded risk bar
+            st.markdown(
+                f"""
+                <div style="background-color:#262730; border-radius:8px; height:16px; width:100%; margin-bottom:16px;">
+                    <div style="background-color:{bar_color}; width:{min(max(risk_score, 2), 100):.1f}%; height:16px; border-radius:8px;"></div>
+                </div>
+                """,
+                unsafe_allow_html=True
+            )
 
+            # Explainable indicators
             st.subheader("Explainable Indicators")
             for item in indicators:
                 st.write(f"- {item}")
 
+            # Highlighted email preview
+            if flagged_words:
+                st.subheader("Highlighted Red-Flag Phrases")
+                highlighted_html = highlight_email_text(email_text, flagged_words)
+                st.markdown(
+                    f"<div style='background-color:#1e1e26; padding:14px; border-radius:8px; border:1px solid #333; line-height:1.6;'>{highlighted_html}</div>",
+                    unsafe_allow_html=True
+                )
+
+            # Defanged URLs + optional VirusTotal
             if urls:
                 st.subheader(f"Extracted URLs ({len(urls)}) — Defanged for Safety")
                 for u in urls:
